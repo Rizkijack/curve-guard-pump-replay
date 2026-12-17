@@ -71,6 +71,16 @@ export interface Settings {
   momTrailBps: number;
   momStopBps: number;
   momHold: number;
+  /** Lottery book: one early entry per coin, hold the runners, cut the dead. */
+  lottoSize: bigint;
+  maxLotto: number;
+  lottoMinReal: bigint;
+  lottoMaxAge: number;
+  lottoStopBps: number;
+  lottoTrailArmBps: number;
+  lottoTrailBps: number;
+  lottoStaleSlots: number;
+  lottoHold: number;
   /** Slippage (bps) on buys and sells. */
   buySlip: number;
   sellSlip: number;
@@ -113,6 +123,15 @@ export const DEFAULTS: Settings = {
   momTrailBps: 2500,
   momStopBps: 800,
   momHold: 600,
+  lottoSize: 20_000_000n,
+  maxLotto: 0,
+  lottoMinReal: 1_000_000_000n,
+  lottoMaxAge: 300,
+  lottoStopBps: 4000,
+  lottoTrailArmBps: 10000,
+  lottoTrailBps: 4000,
+  lottoStaleSlots: 300,
+  lottoHold: 4000,
   buySlip: 800,
   sellSlip: 10_000,
 };
@@ -127,13 +146,15 @@ interface Trade {
 
 interface Tape {
   created: number | null;
+  /** The lottery book already opened this coin once. */
+  lottoDone: boolean;
   trades: Trade[];
   entries: number;
   lastExit: number;
 }
 
 interface Held {
-  kind: 'dip' | 'probe' | 'mom';
+  kind: 'dip' | 'probe' | 'mom' | 'lotto';
   opened: number;
   invested: bigint;
   peakValue: bigint;
@@ -159,7 +180,7 @@ export class CurveGuard implements Bot {
   private tape(mint: Pubkey): Tape {
     let t = this.tapes.get(mint);
     if (t === undefined) {
-      t = { created: null, trades: [], entries: 0, lastExit: -1e12 };
+      t = { created: null, lottoDone: false, trades: [], entries: 0, lastExit: -1e12 };
       this.tapes.set(mint, t);
     }
     return t;
@@ -227,7 +248,14 @@ export class CurveGuard implements Bot {
       if (value > h.peakValue) h.peakValue = value;
       const cost = pos.cost_lamports;
       let exit = h.exiting;
-      if (h.kind === 'mom') {
+      if (h.kind === 'lotto') {
+        const tape = this.tapes.get(mint);
+        const lastSlot = tape !== undefined && tape.trades.length > 0 ? tape.trades[tape.trades.length - 1]!.slot : (tape?.created ?? now);
+        if (!exit && now - lastSlot > this.s.lottoStaleSlots) exit = true;
+        if (!exit && value * BPS <= cost * BigInt(10_000 - this.s.lottoStopBps)) exit = true;
+        if (!exit && h.peakValue * BPS >= cost * BigInt(10_000 + this.s.lottoTrailArmBps) && value * BPS <= h.peakValue * BigInt(10_000 - this.s.lottoTrailBps)) exit = true;
+        if (!exit && now - h.opened > this.s.lottoHold) exit = true;
+      } else if (h.kind === 'mom') {
         if (!exit && h.peakValue * BPS >= cost * BigInt(10_000 + this.s.momArmBps) && value * BPS <= h.peakValue * BigInt(10_000 - this.s.momTrailBps)) exit = true;
         if (!exit && value * BPS <= cost * BigInt(10_000 - this.s.momStopBps)) exit = true;
         if (!exit && now - h.opened > this.s.momHold) exit = true;
@@ -258,14 +286,17 @@ export class CurveGuard implements Bot {
     let dipOpen = 0;
     let probesOpen = 0;
     let momOpen = 0;
+    let lottoOpen = 0;
     for (const [, h] of this.held) {
       if (h.kind === 'dip') dipOpen++;
       else if (h.kind === 'mom') momOpen++;
+      else if (h.kind === 'lotto') lottoOpen++;
       else probesOpen++;
     }
     let probeSlots = Math.min(this.s.maxProbes - probesOpen, slotsLeft);
     let dipSlots = Math.min(this.s.maxDip - dipOpen, slotsLeft);
     let momSlots = Math.min(this.s.maxMom - momOpen, slotsLeft);
+    let lottoSlots = Math.min(this.s.maxLotto - lottoOpen, slotsLeft);
 
     for (const mint of traded) {
       if (orders.length >= cap) break;
@@ -321,6 +352,23 @@ export class CurveGuard implements Bot {
         }
       }
       if (h !== undefined) continue;
+
+      // Lottery book: one early entry per coin, then hold for the completion.
+      if (!t.lottoDone && lottoSlots > 0 && t.created !== null && now - t.created <= this.s.lottoMaxAge && rq >= this.s.lottoMinReal) {
+        const sizeCap = state.maxBuyLamports(mint);
+        let amount = this.s.lottoSize;
+        if (amount > sizeCap) amount = sizeCap;
+        if (amount > free - tx) amount = free - tx;
+        if (amount >= 10_000_000n) {
+          const price = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
+          orders.push({ side: 'buy', mint, quote_lamports: amount, max_slippage_bps: this.s.buySlip, client_id: `l${this.seq++}` });
+          this.held.set(mint, { kind: 'lotto', opened: now, invested: amount, peakValue: 0n, exiting: false, adds: 0, lastAddPrice: price });
+          t.lottoDone = true;
+          free -= amount + tx;
+          lottoSlots--;
+          continue;
+        }
+      }
 
       // Probe book first: cheapest way to reach the distinct-coin guardrail.
       if (!this.probed.has(mint) && this.probed.size + this.heldProbeCount() < this.s.probeTargetCoins && probeSlots > 0) {

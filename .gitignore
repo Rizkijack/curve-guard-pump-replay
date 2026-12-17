@@ -1,0 +1,9 @@
+node_modules/
+__pycache__/
+*.key
+keypair*.json
+makefun-keypair.json
+credentials
+transcripts.tar.gz
+*.log
+.DS_Store
